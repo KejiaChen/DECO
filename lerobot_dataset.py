@@ -37,6 +37,9 @@ def _expect(actual, expected, name):
 
 def _validate_metadata(info, episodes, image_key, config):
     _expect(info["codebase_version"], config["codebase_version"], "codebase_version")
+    for key in ("control_point", "action_representation", "source_speed", "acceptance"):
+        if key in config:
+            _expect(info.get(key), config[key], key)
     feature_shapes = {
         image_key: config["image_shape"],
         "observation.state": config["state_shape"],
@@ -133,7 +136,43 @@ def read_episode(root, info, episode, image_key, task_ids, config):
     tasks = table["task_index"].to_numpy().astype(np.int64)
     if not set(tasks.tolist()).issubset(task_ids):
         raise ValueError(f"Unknown task_index: {path}")
-    return arrays["observation.state"], arrays["action"], tasks, times
+    actions = arrays["action"]
+    if "window_action_key" in config:
+        key = config["window_action_key"]
+        column = table[key].combine_chunks()
+        actions = column.values.values.to_numpy().reshape(length, column.type.list_size, -1)
+        _expect(actions.shape, (length, config["window_horizon"], *config["action_shape"]), key)
+        if not np.isfinite(actions).all() or not np.array_equal(actions[:, 0], arrays["action"]):
+            raise ValueError(f"Invalid window actions: {path}")
+    states = arrays["observation.state"]
+    if "window_state_key" in config:
+        key = config["window_state_key"]
+        column = table[key].combine_chunks()
+        history = column.values.values.to_numpy().reshape(length, column.type.list_size, -1)
+        _expect(history.shape, (length, 2, *config["state_shape"]), key)
+        if not np.isfinite(history).all() or not np.array_equal(history[:, -1], states):
+            raise ValueError(f"Invalid window states: {path}")
+        states = history
+    return states, actions, tasks, times
+
+
+def capture_history_pairs(capture_times, fps):
+    """Return (history row, action row) pairs using the executor's camera clock rule."""
+    times = np.asarray(capture_times, dtype=np.float64)
+    if times.ndim != 1 or not np.isfinite(times).all() or np.any(np.diff(times) < 0):
+        raise ValueError("Expected finite, nondecreasing camera capture times")
+    if not len(times) or not np.isfinite(fps) or fps <= 0:
+        raise ValueError("Expected a nonempty episode and positive camera frequency")
+    captures, first, groups = np.unique(times, return_index=True, return_inverse=True)
+    period = 1 / fps
+    target = captures - period
+    # Search distinct earlier exposures only. On ties the executor takes the older frame.
+    upper = np.minimum(np.searchsorted(captures, target), np.maximum(0, np.arange(len(captures)) - 1))
+    lower = np.maximum(0, upper - 1)
+    prior = np.where(np.abs(captures[lower] - target) <= np.abs(captures[upper] - target), lower, upper)
+    gap = (captures - captures[prior])[groups]
+    current = np.flatnonzero((gap >= period / 2) & (gap <= 1.5 * period))
+    return np.column_stack((first[prior[groups[current]]], current))
 
 
 def _valid_frame_cache(path, shape):
@@ -213,8 +252,14 @@ def prepare_lerobot_v21(data_dir, cache_dir=DEFAULT_CACHE, *, image_key=None,
                         total_episodes=len(episodes), total_frames=info["total_frames"])
         _write_json(manifest_path, manifest)
         ids = [episode["episode_index"] for episode in episodes]
-        random.Random(split_seed).shuffle(ids)
-        train_ids, val_ids = sorted(ids[:cut]), sorted(ids[cut:])
+        if "window_action_key" in config:
+            train_ids, val_ids = ([e["episode_index"] for e in episodes if e["split"] == part]
+                                  for part in ("train", "val"))
+            if not train_ids or not val_ids or sorted(train_ids + val_ids) != ids:
+                raise ValueError("Incomplete source episode split")
+        else:
+            random.Random(split_seed).shuffle(ids)
+            train_ids, val_ids = sorted(ids[:cut]), sorted(ids[cut:])
         split = dict(source_fingerprint=fingerprint, split_seed=split_seed, train_ratio=train_ratio,
                      train_episode_indices=train_ids, val_episode_indices=val_ids,
                      train_frames=sum(len(labels[index][0]) for index in train_ids),
@@ -223,11 +268,22 @@ def prepare_lerobot_v21(data_dir, cache_dir=DEFAULT_CACHE, *, image_key=None,
                      num_frames=split["train_frames"], std_ddof=config["std_ddof"],
                      std_epsilon=config["std_epsilon"])
         for name, column in (("observation", 0), ("action", 1)):
-            values = np.concatenate([labels[index][column] for index in train_ids]).astype(np.float64)
+            # Row zero provides history for the first exported window.
+            skip = int("window_state_key" in config or (name == "action" and "window_action_key" in config))
+            values = np.concatenate([labels[index][column][skip:] for index in train_ids]).astype(np.float64)
+            values = values.reshape(-1, values.shape[-1])
             for suffix, result in (("mean", values.mean(0)), ("std", values.std(0, ddof=config["std_ddof"])),
                                    ("min", values.min(0)), ("max", values.max(0))):
                 stats[f"{name}_{suffix}"] = result.tolist()
-        partition = cache / "splits" / f"seed-{split_seed}-train-{train_ratio:g}"
+        partition_name = f"seed-{split_seed}-train-{train_ratio:g}"
+        if "window_action_key" in config:
+            split.pop("split_seed")
+            split.pop("train_ratio")
+            split["source"] = "meta/episodes.jsonl"
+            split["train_windows"] = split["train_frames"] - len(train_ids)
+            split["val_windows"] = split["val_frames"] - len(val_ids)
+            partition_name = "source-episodes"
+        partition = cache / "splits" / partition_name
         _write_json(partition / "split.json", split)
         _write_json(partition / "stats.json", stats)
     return dict(manifest=manifest, split=split, stats=stats, cache_dir=str(cache),
@@ -250,6 +306,9 @@ class LeRobotV21Dataset(Dataset):
         if norm_type not in ("mean_std", "min_max"):
             raise ValueError("norm_type must be mean_std or min_max")
         self.reader = load_reader_config(reader)
+        self.windowed = "window_action_key" in self.reader
+        if self.windowed and chunk_size != self.reader["window_horizon"]:
+            raise ValueError("Prediction length must match the saved action chunks")
         self.prepared = prepare_lerobot_v21(data_dir, cache_dir, image_key=image_key,
                                            split_seed=split_seed, train_ratio=train_ratio, reader=self.reader)
         root, info, episodes, task_ids, image_key, _, _ = _source(data_dir, image_key, self.reader)
@@ -258,12 +317,22 @@ class LeRobotV21Dataset(Dataset):
         self.transform = transform
         self.chunksize = chunk_size
         self.labels = {}
+        self.capture_pairs = {}
         self._ends = []
         total = 0
         episode_map = {episode["episode_index"]: episode for episode in episodes}
         for index in self.episode_indices:
             self.labels[index] = read_episode(root, info, episode_map[index], image_key, task_ids, self.reader)[:3]
-            total += len(self.labels[index][0])
+            count = len(self.labels[index][0]) - int(self.windowed)
+            if "history_capture_hz" in self.reader:
+                if not self.windowed:
+                    raise ValueError("Camera history requires precomputed action windows")
+                path, _ = episode_paths(root, info, index, image_key)
+                captures = pq.read_table(path, columns=["capture_time_s"])["capture_time_s"].to_numpy()
+                pairs = capture_history_pairs(captures, self.reader["history_capture_hz"])
+                self.capture_pairs[index] = pairs
+                count = len(pairs)
+            total += count
             self._ends.append(total)
         self._ends = np.asarray(self._ends)
         stats = self.prepared["stats"]
@@ -285,13 +354,24 @@ class LeRobotV21Dataset(Dataset):
         return int(self._ends[-1])
 
     def locate(self, index):
+        episode, _, frame = self.locate_pair(index)
+        return episode, frame
+
+    def locate_pair(self, index):
+        """Map a dataset window to its episode, history row and action-start row."""
         if index < 0:
             index += len(self)
         if index < 0 or index >= len(self):
             raise IndexError(index)
         position = int(np.searchsorted(self._ends, index, side="right"))
         start = int(self._ends[position - 1]) if position else 0
-        return self.episode_indices[position], index - start
+        episode = self.episode_indices[position]
+        offset = index - start
+        if self.capture_pairs:
+            history, frame = self.capture_pairs[episode][offset]
+            return episode, int(history), int(frame)
+        frame = offset + int(self.windowed)
+        return episode, offset, frame
 
     def _video(self, episode_id):
         if self._pid != os.getpid():
@@ -311,13 +391,26 @@ class LeRobotV21Dataset(Dataset):
         return state
 
     def __getitem__(self, index):
-        episode_id, frame = self.locate(index)
-        rgb = np.array(self._video(episode_id)[frame], copy=True)
-        if self.transform is not None:
-            image = self.transform(Image.fromarray(rgb))
-        else:
-            image = torch.from_numpy(rgb).permute(2, 0, 1).float().div_(np.iinfo(rgb.dtype).max)
+        episode_id, history, frame = self.locate_pair(index)
+        def image_at(row):
+            rgb = np.array(self._video(episode_id)[row], copy=True)
+            if self.transform is not None:
+                return self.transform(Image.fromarray(rgb))
+            return torch.from_numpy(rgb).permute(2, 0, 1).float().div_(255)
+
         states, actions, tasks = self.labels[episode_id]
+        empty = torch.empty(0, dtype=torch.float32)
+        if self.windowed:
+            # Share random torchvision augmentation across this camera's two frames.
+            with torch.random.fork_rng(devices=[]):
+                previous = image_at(history)
+            image = image_at(frame)
+            state_rows = states[frame].copy() if "window_state_key" in self.reader else states[[history, frame]]
+            state = (torch.from_numpy(state_rows) - self.obs_mean) / self.obs_std
+            action = (torch.from_numpy(actions[frame].copy()) - self.action_mean) / self.action_std
+            mask = torch.ones(self.chunksize, dtype=torch.bool)
+            return previous, image, empty, empty.clone(), state.flatten(), action, mask, torch.tensor(tasks[frame])
+        image = image_at(frame)
         state = torch.from_numpy(states[frame].copy())
         valid = min(self.chunksize, len(actions) - frame)
         positions = np.minimum(np.arange(frame, frame + self.chunksize), len(actions) - 1)
@@ -325,5 +418,4 @@ class LeRobotV21Dataset(Dataset):
         state = (state - self.obs_mean) / self.obs_std
         action = (action - self.action_mean) / self.action_std
         mask = torch.arange(self.chunksize) < valid
-        empty = torch.empty(0, dtype=torch.float32)
         return image, empty, empty.clone(), empty.clone(), state, action, mask, torch.tensor(tasks[frame], dtype=torch.long)

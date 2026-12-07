@@ -1,0 +1,40 @@
+model_name: dp
+seed: 42
+drop_last_validation: false
+model:
+  num_cameras: 1
+  observation_steps: 2
+  observation_dim: 10
+  action_dim: 10
+  chunk_size: 16
+  obs_state: true
+  img_size: [128, 128]
+  dim_list: [128, 256, 512]
+  time_dim: 128
+  n_groups: 8
+  spatial_keypoints: 32
+  noise_scheduler_type: DDIM
+  train_step: 100
+  infer_step: 10
+  replace_groupnorm_backbone: true
+data:
+  format: lerobot_v21
+  cache_dir: ../specialist/datasets/pick_and_place_261125/single/training/.deco_cache/world048_original_ik/ee_relative
+  image_key: observation.images.wrist
+  chunk_size: 16
+  norm_type: mean_std
+  reader:
+    source_speed: 1.0
+    acceptance: ik_only
+    control_point: fingertip_tcp
+    action_representation: ee_relative
+    window_state_key: observation.state.history
+    image_shape: [128, 128, 3]
+    state_shape: [10]
+    action_shape: [10]
+    window_action_key: action.chunk
+    window_horizon: 16
+img:
+  img_size: [128, 128]
+  img_mean: [0.485, 0.456, 0.406]
+  img_std: [0.229, 0.224, 0.225]

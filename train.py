@@ -146,6 +146,11 @@ def main(opt):
 
     config = yaml.safe_load(open(opt.config, 'r'))
     act_dim, chunksize, obs_state = config['model']['action_dim'], config['model']['chunk_size'], config['model']['obs_state']
+    if "seed" in config:
+        import numpy as np
+        random.seed(config["seed"])
+        np.random.seed(config["seed"])
+        torch.manual_seed(config["seed"])
     img_size = config['img']['img_size']
     img_mean, img_std = config['img']['img_mean'], config['img']['img_std']
     model_name = config['model_name']
@@ -195,7 +200,7 @@ def main(opt):
                                                num_workers=opt.num_workers, pin_memory=True, drop_last=True,
                                                sampler=train_sampler)
     test_loader = torch.utils.data.DataLoader(test_dataset, batch_size=batch_size, shuffle=shuffle,
-                                              num_workers=opt.num_workers, pin_memory=True, drop_last=True,
+                                              num_workers=opt.num_workers, pin_memory=True, drop_last=config.get('drop_last_validation', True),
                                               sampler=val_sampler)
 
     net = importmodule.modeling(**config['model']) 

@@ -32,6 +32,8 @@ class DiffusionModel(nn.Module):
             beta_schedule="squaredcos_cap_v2",
             replace_groupnorm_backbone=False,
             num_cameras=2,
+            observation_dim=None,
+            observation_steps=1,
             ):
         super().__init__()
 
@@ -44,15 +46,18 @@ class DiffusionModel(nn.Module):
         self.use_task_condition = use_task_condition
         self.use_tactile = use_tactile
         self.num_cameras = num_cameras
+        self.observation_steps = observation_steps
+        if num_cameras * observation_steps not in (1, 2):
+            raise ValueError("Expected one or two RGB input frames")
         self.rgb_encoder = ImageEncoder(img_size=img_size, spatial_kps=spatial_keypoints, replace_groupnorm_backbone=replace_groupnorm_backbone)
-        global_cond_dim = self.rgb_encoder.feature_dim * num_cameras
+        global_cond_dim = self.rgb_encoder.feature_dim * num_cameras * observation_steps
 
         if self.use_task_condition:
             self.task_encoder = nn.Embedding(num_tasks, time_dim)
             global_cond_dim = global_cond_dim + time_dim
 
         if self.obs_state:
-            global_cond_dim = global_cond_dim + act_dim 
+            global_cond_dim = global_cond_dim + (observation_dim or act_dim) * observation_steps
         
         if self.use_tactile:
             global_cond_dim = global_cond_dim + time_dim  # assuming tactile feature dim is time_dim
@@ -78,7 +83,7 @@ class DiffusionModel(nn.Module):
             )
     
     def forward(self, img1, img2, obs=None, act=None, task_idx=None, tac1=None, tac2=None, action_mask=None, training=True):
-        images = (img1, img2)[:self.num_cameras]
+        images = (img1, img2)[:self.num_cameras * self.observation_steps]
         rgb_features = [self.rgb_encoder(image) for image in images]
         condition = torch.cat(rgb_features, dim=-1)
 
@@ -414,7 +419,9 @@ def modeling(
     beta_schedule="squaredcos_cap_v2", 
     replace_groupnorm_backbone=False,
     pretrain_model_path=None,
-    num_cameras=2):
+    num_cameras=2,
+    observation_dim=None,
+    observation_steps=1):
 
     dp = DiffusionModel(
             act_dim=action_dim,
@@ -435,6 +442,8 @@ def modeling(
             beta_schedule=beta_schedule,
             replace_groupnorm_backbone=replace_groupnorm_backbone,
             num_cameras=num_cameras,
+            observation_dim=observation_dim,
+            observation_steps=observation_steps,
         )
     if pretrain_model_path:
         print("loading pretrained weights from {}".format(pretrain_model_path))
