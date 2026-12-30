@@ -12,6 +12,7 @@ import matplotlib
 matplotlib.use('Agg')
 from matplotlib import pyplot as plt
 from dataset import build_dataset, letterbox
+from x3_tcp_frames import training_data_config
 from torchvision.transforms import v2 as transforms
 try:
     from torch.optim.lr_scheduler import _LRScheduler
@@ -113,6 +114,9 @@ class LossHistory():
 
 def main(opt):
     import os
+    with open(opt.config) as stream:
+        config = yaml.safe_load(stream)
+    data_config = training_data_config(config, check_model=True)
     os.environ['CUDA_VISIBLE_DEVICES'] = opt.device_id
     Cuda = True if torch.cuda.is_available() else False
     ngpus_per_node = torch.cuda.device_count()
@@ -144,7 +148,6 @@ def main(opt):
         loss_history = None
 
 
-    config = yaml.safe_load(open(opt.config, 'r'))
     act_dim, chunksize, obs_state = config['model']['action_dim'], config['model']['chunk_size'], config['model']['obs_state']
     if "seed" in config:
         import numpy as np
@@ -157,7 +160,11 @@ def main(opt):
     find_unused_parameters = model_name == 'deco'
     importmodule = importlib.import_module(f"models.{model_name}")
 
-    if img_size[0] != img_size[1]:
+    source_shape = data_config.get("reader", {}).get("image_shape")
+    if source_shape and tuple(source_shape[:2]) == tuple(img_size):
+        # LeRobot already verifies the decoded image shape. Preserve its native pixels.
+        resize_transform = torch.nn.Identity()
+    elif img_size[0] != img_size[1]:
         print('use transform.Resize to ', img_size)
         resize_transform = transforms.Resize(img_size)
     else:
@@ -183,8 +190,8 @@ def main(opt):
             mean=img_mean, 
             std=img_std)
         ])
-    train_dataset = build_dataset(data_dir=opt.data, train=True, transform=train_transform, **config['data'])
-    test_dataset = build_dataset(data_dir=opt.data, train=False, transform=test_transform, **config['data'])
+    train_dataset = build_dataset(data_dir=opt.data, train=True, transform=train_transform, **data_config)
+    test_dataset = build_dataset(data_dir=opt.data, train=False, transform=test_transform, **data_config)
 
     if opt.distributed:
         train_sampler = torch.utils.data.distributed.DistributedSampler(train_dataset, shuffle=True)

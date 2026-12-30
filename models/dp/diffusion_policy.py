@@ -11,6 +11,11 @@ from diffusers.schedulers.scheduling_ddim import DDIMScheduler
 from diffusers.schedulers.scheduling_ddpm import DDPMScheduler
 
 
+# Each spatial downsampling stage in torchvision ResNet-18 rounds up.
+BACKBONE_STRIDE = 32
+IMAGE_AXES = 2
+
+
 class DiffusionModel(nn.Module):
     def __init__(
             self, 
@@ -37,7 +42,6 @@ class DiffusionModel(nn.Module):
             ):
         super().__init__()
 
-        assert img_size[0] % 32 == 0 and img_size[1] % 32 == 0, "Image size must be divisible by 32"
         self.train_step = train_step
         self.num_inference_steps = infer_step
         self.chunk_size = chunk_size
@@ -47,8 +51,8 @@ class DiffusionModel(nn.Module):
         self.use_tactile = use_tactile
         self.num_cameras = num_cameras
         self.observation_steps = observation_steps
-        if num_cameras * observation_steps not in (1, 2):
-            raise ValueError("Expected one or two RGB input frames")
+        if observation_steps < 1 or (num_cameras != 1 and (num_cameras, observation_steps) != (2, 1)):
+            raise ValueError("Expected a single-camera history or two simultaneous cameras")
         self.rgb_encoder = ImageEncoder(img_size=img_size, spatial_kps=spatial_keypoints, replace_groupnorm_backbone=replace_groupnorm_backbone)
         global_cond_dim = self.rgb_encoder.feature_dim * num_cameras * observation_steps
 
@@ -83,7 +87,12 @@ class DiffusionModel(nn.Module):
             )
     
     def forward(self, img1, img2, obs=None, act=None, task_idx=None, tac1=None, tac2=None, action_mask=None, training=True):
-        images = (img1, img2)[:self.num_cameras * self.observation_steps]
+        if self.observation_steps > 2:
+            if img1.ndim != 5 or img1.shape[1] != self.observation_steps - 1:
+                raise ValueError("Expected a sequence of previous wrist frames and one current frame")
+            images = (*img1.unbind(dim=1), img2)
+        else:
+            images = (img1, img2)[:self.num_cameras * self.observation_steps]
         rgb_features = [self.rgb_encoder(image) for image in images]
         condition = torch.cat(rgb_features, dim=-1)
 
@@ -262,6 +271,9 @@ class ImageEncoder(nn.Module):
 
     def __init__(self, img_size: List[int], spatial_kps: int = 32, replace_groupnorm_backbone: bool = False):
         super().__init__()
+        if len(img_size) != IMAGE_AXES or any(type(n) is not int or n <= 0 for n in img_size):
+            raise ValueError(f"Invalid image shape {img_size}")
+        self.image_size = tuple(img_size)
         if replace_groupnorm_backbone:
             backbone_model = getattr(torchvision.models, "resnet18")(
                 weights=None, # "ResNet18_Weights.IMAGENET1K_V1",
@@ -278,7 +290,8 @@ class ImageEncoder(nn.Module):
             backbone_model = getattr(torchvision.models, "resnet18")(weights="ResNet18_Weights.IMAGENET1K_V1")
             self.backbone = nn.Sequential(*(list(backbone_model.children())[:-2]))
 
-        feature_map_shape = (512, img_size[0] // 32, img_size[1] // 32)
+        spatial_shape = tuple(math.ceil(n / BACKBONE_STRIDE) for n in self.image_size)
+        feature_map_shape = (backbone_model.fc.in_features, *spatial_shape)
         self.pool = SpatialSoftmax(feature_map_shape, num_kp=spatial_kps)
         self.feature_dim = spatial_kps * 2
         self.out = nn.Linear(self.feature_dim, self.feature_dim)
@@ -291,6 +304,8 @@ class ImageEncoder(nn.Module):
         Returns:
             (B, D) image feature.
         """
+        if tuple(x.shape[-IMAGE_AXES:]) != self.image_size:
+            raise ValueError(f"Expected image size {self.image_size}, got {tuple(x.shape)}")
         # Extract backbone feature.
         x = torch.flatten(self.pool(self.backbone(x)), start_dim=1)
         # Final linear layer with non-linearity.
