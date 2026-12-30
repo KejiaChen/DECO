@@ -1,4 +1,4 @@
-"""Export reconstructed X3 audio windows to the DECO fingertip-relative training format."""
+"""Export exposure-aligned absolute fingertip poses and wrist frames from X3 audio states."""
 import argparse
 import csv
 import hashlib
@@ -16,10 +16,11 @@ from specialist_dataset import schema
 from specialist_dataset.read import Recording
 
 from export_fr3_datasets import (
-    DATA, DEFAULT_DEPLOYMENT, HORIZON, SIZE, VIDEO, VIDEO_KEY, encode_video,
+    DATA, DEFAULT_DEPLOYMENT, SIZE, VIDEO, VIDEO_KEY, encode_video,
     read_tcp_transform, sample_tcp,
 )
-from export_fr3_ee_relative import arrow_vectors, targets_in_anchor
+from export_fr3_ee_relative import arrow_vectors
+from trial_selection import read_exclusions
 
 WORKSPACE = Path(__file__).resolve().parents[2]
 LAYOUT = WORKSPACE / "specialist_sim/src/specialist_sim/configs/fr3_omega.toml"
@@ -43,28 +44,22 @@ def exposure_segments(times, bounds):
         raise ValueError("Invalid wrist exposure timestamps")
     rows = np.flatnonzero((times >= bounds[0]) & (times <= bounds[1]))
     gaps = np.flatnonzero(np.abs(np.diff(times[rows]) - 1 / FPS) > 0.5 / FPS) + 1
-    # One historical frame, one current frame and sixteen future exposures.
-    return [part for part in np.split(rows, gaps) if len(part) >= HORIZON + 2]
+    return [part for part in np.split(rows, gaps) if len(part)]
 
 
-def episode_table(tcp, captures, image_rows, index, first_frame):
-    xyz, width = tcp[:, :3], tcp[:, 9]
+def episode_table(tcp, captures, image_rows, index, first_frame, trial, segment_index):
+    # sample_tcp returns the first two rotation matrix columns.
     first, second = tcp[:, 3:6], tcp[:, 6:9]
-    rot = np.stack((first, second, np.cross(first, second)), axis=-1)
-    ticks = np.arange(len(tcp) - HORIZON)
-    prev = np.maximum(ticks - 1, 0)
-    history = np.column_stack((prev, ticks))
-    future = ticks[:, None] + np.arange(1, HORIZON + 1)
-    states = targets_in_anchor(xyz[history], rot[history], width[history], xyz[ticks, None], rot[ticks, None])
-    states[:, 1, :9] = [0, 0, 0, 1, 0, 0, 0, 1, 0]
-    actions = targets_in_anchor(xyz[future], rot[future], width[future], xyz[ticks, None], rot[ticks, None])
+    rotation = np.stack((first, second, np.cross(first, second)), axis=-1)
+    ticks = np.arange(len(tcp), dtype=np.int64)
     return pa.table({
-        "episode_index": np.full(len(ticks), index), "frame_index": ticks, "index": first_frame + ticks,
-        "task_index": np.zeros(len(ticks), dtype=np.int64), "timestamp": ticks.astype(np.float32) / FPS,
-        "source_tick": image_rows[ticks], "source_image_row": image_rows[ticks],
-        "capture_time_s": captures[ticks], "source_target_time_s": captures[ticks],
-        "observation.state": arrow_vectors(states[:, 1]), "observation.state.history": arrow_vectors(states),
-        "action": arrow_vectors(actions[:, 0]), "action.chunk": arrow_vectors(actions),
+        "trial": [trial] * len(tcp), "segment_index": np.full(len(tcp), segment_index),
+        "episode_index": np.full(len(tcp), index), "frame_index": ticks, "index": first_frame + ticks,
+        "task_index": np.zeros(len(tcp), dtype=np.int64), "timestamp": ticks.astype(np.float32) / FPS,
+        "source_image_row": image_rows, "capture_time_s": captures,
+        "tcp_position_m": arrow_vectors(tcp[:, :3]),
+        "tcp_quaternion_xyzw": arrow_vectors(Rotation.from_matrix(rotation).as_quat()),
+        "gripper_opening_normalized": tcp[:, 9],
     })
 
 
@@ -75,7 +70,8 @@ def features(table):
         while pa.types.is_fixed_size_list(dtype):
             shape.append(dtype.list_size)
             dtype = dtype.value_type
-        result[field.name] = dict(dtype=np.dtype(dtype.to_pandas_dtype()).name, shape=shape or [1], names=None)
+        name = "string" if pa.types.is_string(dtype) else np.dtype(dtype.to_pandas_dtype()).name
+        result[field.name] = dict(dtype=name, shape=shape or [1], names=None)
     result[VIDEO_KEY] = dict(dtype="video", shape=[SIZE, SIZE, 3], names=["height", "width", "channels"],
                              info={"video.fps": FPS, "video.codec": "h264", "video.pix_fmt": "yuv420p",
                                    "video.is_depth_map": False, "video.has_audio": False})
@@ -84,6 +80,10 @@ def features(table):
 
 def export(report, destination, task, layout=LAYOUT, deployment=DEFAULT_DEPLOYMENT):
     """Publish a unique batch directory only after metadata, videos and labels agree."""
+    parameters = dict(line.split("=", 1) for line in report.with_name("parameters.txt").read_text().splitlines() if "=" in line)
+    reference_anchor = int(parameters["anchor_ids"].split(",")[0])
+    if destination.exists():
+        raise FileExistsError(f"Choose a new export directory: {destination}")
     with layout.open("rb") as stream:
         mount = tomllib.load(stream)["layout"]
     calibration, flange_tcp = read_tcp_transform(deployment)
@@ -91,15 +91,20 @@ def export(report, destination, task, layout=LAYOUT, deployment=DEFAULT_DEPLOYME
     tag_tcp = np.linalg.solve(flange_tag, flange_tcp)
     with report.open(newline="") as stream:
         trials = list(csv.DictReader(stream))
+    excluded = read_exclusions(Path(parameters["dataset"]))
+    skipped = {r["trial"]: "excluded after processing" for r in trials if r["trial"] in excluded}
+    trials = [r for r in trials if r["trial"] not in excluded]
+    if not trials:
+        raise ValueError("No trials remain for X3 dataset export")
     if any(row["state_boundary"] != "audio" for row in trials):
         raise ValueError("Expected a reconstruction report for audio-window states")
     # Order by a task/trial hash so the validation tail is independent of recording order.
     trials.sort(key=lambda r: hashlib.sha256(f"{task}:{r['trial']}".encode()).digest())
     destination.parent.mkdir(parents=True, exist_ok=True)
-    episodes, frame_count, skipped = [], 0, {}
+    episodes, frame_count = [], 0
     with tempfile.TemporaryDirectory(dir=destination.parent) as tmp:
         batch = Path(tmp) / "batch"
-        root = batch / "ee_relative"
+        root = batch / "tcp_frames"
         meta = root / "meta"
         meta.mkdir(parents=True)
         for row in trials:
@@ -115,24 +120,24 @@ def export(report, destination, task, layout=LAYOUT, deployment=DEFAULT_DEPLOYME
                 del images
                 segments = exposure_segments(image_times, bounds)
                 if not segments:
-                    skipped[trial] = "no consecutive 18-exposure window"
-                for segment in segments:
+                    skipped[trial] = "no wrist exposure inside the audio interval"
+                for segment_index, segment in enumerate(segments):
                     times = image_times[segment]
                     tcp = sample_tcp(recording, times, np.eye(4), tag_tcp, bounds)
                     if not np.isfinite(tcp).all():
                         raise ValueError(f"Nonfinite fingertip state in trial {trial}")
                     index = len(episodes)
-                    table = episode_table(tcp, times, segment, index, frame_count)
+                    table = episode_table(tcp, times, segment, index, frame_count, trial, segment_index)
                     fmt = dict(episode_index=index, episode_chunk=index // 1000, video_key=VIDEO_KEY)
                     path = root / DATA.format(**fmt)
                     path.parent.mkdir(parents=True, exist_ok=True)
                     pq.write_table(table, path)
-                    encode_video(root / VIDEO.format(**fmt), recording, segment[:len(table)], image_times)
+                    encode_video(root / VIDEO.format(**fmt), recording, segment, image_times)
                     episodes.append(dict(episode_index=index, trial=trial, tasks=[task], length=len(table),
-                                         windows=len(table)-1, state_rrd=row["state_rrd"]))
+                                         segment_index=segment_index, state_rrd=row["state_rrd"]))
                     frame_count += len(table)
         if not episodes:
-            raise ValueError(f"No valid ee_relative windows in {report}: {skipped}")
+            raise ValueError(f"No valid wrist exposures in {report}: {skipped}")
 
         used = list(dict.fromkeys(ep["trial"] for ep in episodes))
         nval = max(1, round(len(used) * 0.1)) if len(used) > 1 else 0
@@ -145,10 +150,9 @@ def export(report, destination, task, layout=LAYOUT, deployment=DEFAULT_DEPLOYME
                     total_chunks=(len(episodes)+999)//1000, total_tasks=1,
                     splits={"train": f"0:{cut}", "val": f"{cut}:{len(episodes)}"},
                     data_path=DATA, video_path=VIDEO, features=features(table), source_speed=1.0,
-                    control_point="fingertip_tcp", action_representation="ee_relative",
-                    rotation_representation="rot6d_first_two_rows", history_steps=2, prediction_steps=HORIZON,
-                    observation_state="previous and current exposure TCP relative to current TCP, absolute normalized width",
-                    action_definition="T(t)^-1 @ T(t+j), j=1..16; xyz m, rot6d rows, absolute normalized width",
+                    control_point="fingertip_tcp", frame_format="x3_tcp_frames_v1",
+                    pose_frame="reconstruction_world", reference_anchor_id=reference_anchor,
+                    rotation_representation="quaternion_xyzw",
                     acceptance="x3_audio_reconstruction", source_report=str(report.resolve()), skipped_trials=skipped,
                     flange_to_tcp_xyz_xyzw=calibration.tolist(), tag_from_tcp=tag_tcp.tolist(),
                     calibration_source=str(deployment), mount_layout=str(layout))
@@ -156,13 +160,17 @@ def export(report, destination, task, layout=LAYOUT, deployment=DEFAULT_DEPLOYME
         (meta/"episodes.jsonl").write_text("".join(json.dumps(ep)+"\n" for ep in episodes))
         (meta/"tasks.jsonl").write_text(json.dumps(dict(task_index=0, task=task))+"\n")
         cfg = yaml.safe_load(TEMPLATE.read_text())
-        cfg["data"]["reader"]["acceptance"] = info["acceptance"]
+        del cfg["data"]["chunk_size"]
+        reader = cfg["data"]["reader"]
+        for key in ("window_state_key", "window_action_key", "window_horizon", "action_representation"):
+            del reader[key]
+        reader.update(frame_format=info["frame_format"], acceptance=info["acceptance"])
         cfg["data"]["cache_dir"] = str(destination.resolve() / "deco_cache")
-        (batch/TEMPLATE.name).write_text(yaml.safe_dump(cfg, sort_keys=False))
+        (batch/"x3_tcp_frames.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False))
         batch.rename(destination)
 
-    print(f"DECO dataset: {destination/'ee_relative'} ({len(used)} trials, {sum(e['windows'] for e in episodes)} windows)")
-    print(f"DECO config: {destination/TEMPLATE.name}")
+    print(f"DECO dataset: {destination/'tcp_frames'} ({len(used)} trials, {len(episodes)} segments, {frame_count} frames)")
+    print(f"DECO config: {destination/'x3_tcp_frames.yaml'}")
     if skipped:
         print(f"Skipped trials: {skipped}")
     if not validation:
